@@ -1152,7 +1152,16 @@ local function startChestFarm()
     task.spawn(chestFarmLoop)
 end
 
---================ SERVER HOP (FAST & RELIABLE) ================--
+--================ SERVER HOP (FAST & RELIABLE - GUARANTEED) ================--
+local HOP_SETTINGS = {
+    MAX_RETRIES       = 10,                  -- Kitni baar retry kare agar fail ho
+    MIN_PLAYERS       = 1,                   -- Server mein minimum kitne players ho
+    MAX_PLAYERS       = 20,                  -- Server mein maximum kitne players ho (full se bachne ke liye)
+    HOP_DELAY         = 1,                   -- Har hop attempt ke beech delay (seconds)
+    SORT_BY           = "least_players",     -- "least_players" (best for unlooted chests) ya "random"
+    EXCLUDE_CURRENT   = true,                -- Current server skip kare
+}
+
 local VISITED_SERVERS_FILE = "bf_visited_servers.txt"
 local visitedServers = {}
 
@@ -1186,146 +1195,133 @@ local function recordVisitedServer(jobId)
     end)
 end
 
--- Multi-proxy fetch with cursor pagination
-local function fetchServerJson(placeId, sortOrder, cursor)
-    local order = sortOrder or "Desc"
-    local cursorParam = (cursor and cursor ~= "") and ("&cursor=" .. tostring(cursor)) or ""
-    local raw = nil
-
-    -- 1. RoProxy (primary proxy for executor HTTP)
-    local urlRoProxy = "https://games.roproxy.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
-    local ok1, res1 = pcall(function() return game:HttpGet(urlRoProxy) end)
-    if ok1 and res1 and #tostring(res1) > 40 then
-        raw = res1
-    end
-
-    -- 2. Direct games.roblox.com fallback
-    if not raw then
-        local urlDirect = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
-        local ok2, res2 = pcall(function() return game:HttpGet(urlDirect) end)
-        if ok2 and res2 and #tostring(res2) > 40 then
-            raw = res2
-        end
-    end
-
-    -- 3. Executor request() fallback
-    if not raw then
-        local req = (syn and syn.request) or request or http_request or (http and http.request)
-        if req then
-            local ok3, res3 = pcall(function()
-                return req({
-                    Url = urlRoProxy,
-                    Method = "GET",
-                    Headers = { ["User-Agent"] = "Roblox/WinInet" }
-                })
-            end)
-            if ok3 and res3 then
-                local b = res3.Body or res3.body
-                if b and #tostring(b) > 40 then
-                    raw = b
-                end
-            end
-        end
-    end
-
-    -- 4. AllOrigins proxy fallback
-    if not raw then
-        local target = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
-        local allOriginsUrl = "https://api.allorigins.win/raw?url=" .. HttpService:UrlEncode(target)
-        local ok4, res4 = pcall(function() return game:HttpGet(allOriginsUrl) end)
-        if ok4 and res4 and #tostring(res4) > 40 then
-            raw = res4
-        end
-    end
-
-    if raw then
-        local ok, decoded = pcall(function()
-            return HttpService:JSONDecode(raw)
-        end)
-        if ok and type(decoded) == "table" then
-            return decoded
-        end
-    end
-    return nil
-end
-
-local function fetchAvailableServers()
-    loadVisitedServers()
+-- Server list fetcher with multi-proxy and pagination (from user's hopping code)
+local function getServers()
     local servers = {}
+    local cursor = ""
     local placeId = getTargetPlaceId() or game.PlaceId
+    local primaryUrl = string.format("https://games.roproxy.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(placeId))
+    local backupUrl = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(placeId))
 
-    local function parseList(serverList)
-        if not serverList or type(serverList) ~= "table" then return end
-        for _, s in ipairs(serverList) do
-            local sid = tostring(s.id)
-            local playing = tonumber(s.playing) or 0
-            local max = tonumber(s.maxPlayers) or 12
+    local attempts = 0
+    while attempts < 5 do
+        attempts = attempts + 1
+        local cursorParam = (cursor and cursor ~= "") and ("&cursor=" .. cursor) or ""
+        local reqUrls = { primaryUrl .. cursorParam, backupUrl .. cursorParam }
+        local pageData = nil
 
-            -- Any server with space (playing < max) is valid
-            -- Low player servers are preferred for chest farming
-            if sid ~= game.JobId and not visitedServers[sid] then
-                if playing < max then
-                    table.insert(servers, { id = sid, playing = playing })
+        for _, reqUrl in ipairs(reqUrls) do
+            local ok, response = pcall(function()
+                if syn and syn.request then
+                    return syn.request({ Url = reqUrl, Method = "GET" })
+                elseif http and http.request then
+                    return http.request({ Url = reqUrl, Method = "GET" })
+                elseif request then
+                    return request({ Url = reqUrl, Method = "GET" })
+                elseif http_request then
+                    return http_request({ Url = reqUrl, Method = "GET" })
+                else
+                    return { Body = game:HttpGet(reqUrl) }
+                end
+            end)
+
+            if ok and response then
+                local body = response.Body or response.body or response
+                local decodeOk, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+                if decodeOk and decoded and decoded.data then
+                    pageData = decoded
+                    break
                 end
             end
         end
-    end
 
-    -- Page 1: Descending
-    local p1 = fetchServerJson(placeId, "Desc")
-    if p1 and p1.data then
-        parseList(p1.data)
-        -- If page 1 was mostly full, fetch page 2
-        if #servers < 10 and p1.nextPageCursor then
-            local p2 = fetchServerJson(placeId, "Desc", p1.nextPageCursor)
-            if p2 and p2.data then
-                parseList(p2.data)
-            end
-        end
-    end
+        if pageData and pageData.data then
+            for _, server in ipairs(pageData.data) do
+                local sPlaying = tonumber(server.playing) or 0
+                local sMax = tonumber(server.maxPlayers) or 12
+                local sId = tostring(server.id)
 
-    -- If still under 6 servers, try Ascending (lower player count)
-    if #servers < 6 then
-        local asc1 = fetchServerJson(placeId, "Asc")
-        if asc1 and asc1.data then
-            parseList(asc1.data)
-            if #servers < 10 and asc1.nextPageCursor then
-                local asc2 = fetchServerJson(placeId, "Asc", asc1.nextPageCursor)
-                if asc2 and asc2.data then
-                    parseList(asc2.data)
+                -- Skip full servers, apply player count filter
+                if sPlaying < sMax
+                   and sPlaying >= HOP_SETTINGS.MIN_PLAYERS
+                   and sPlaying <= HOP_SETTINGS.MAX_PLAYERS
+                   and sId ~= "" then
+
+                    local isCurrent = (HOP_SETTINGS.EXCLUDE_CURRENT and sId == game.JobId)
+                    local isVisited = visitedServers[sId]
+
+                    if not isCurrent and not isVisited then
+                        table.insert(servers, {
+                            id         = sId,
+                            playing    = sPlaying,
+                            maxPlayers = sMax,
+                            ping       = server.ping or 0,
+                            fps        = server.fps or 0,
+                        })
+                    end
                 end
             end
-        end
-    end
 
-    -- If placeId differed from canonical, try canonical
-    if #servers == 0 and placeId ~= game.PlaceId then
-        local alt = fetchServerJson(game.PlaceId, "Desc") or fetchServerJson(game.PlaceId, "Asc")
-        if alt and alt.data then
-            placeId = game.PlaceId
-            parseList(alt.data)
-        end
-    end
-
-    -- If all servers visited in last 20m, reset cache and retry
-    if #servers == 0 and p1 and p1.data then
-        visitedServers = { [game.JobId] = true }
-        pcall(function()
-            if writefile then
-                writefile(VISITED_SERVERS_FILE, game.JobId .. "|" .. tostring(os.time()))
+            cursor = pageData.nextPageCursor
+            if not cursor or cursor == "" or #servers >= 20 then
+                break
             end
-        end)
-        parseList(p1.data)
+        else
+            task.wait(0.3)
+        end
     end
 
-    local resultIds = {}
-    for _, s in ipairs(servers) do
-        table.insert(resultIds, s.id)
-    end
-    return resultIds, placeId
+    return servers, placeId
 end
 
-local MAX_HOP_TRIES = 10
+-- Sort servers based on setting (least_players preferred for chest farming)
+local function sortServers(servers)
+    if HOP_SETTINGS.SORT_BY == "least_players" then
+        table.sort(servers, function(a, b)
+            return a.playing < b.playing
+        end)
+    elseif HOP_SETTINGS.SORT_BY == "most_players" then
+        table.sort(servers, function(a, b)
+            return a.playing > b.playing
+        end)
+    elseif HOP_SETTINGS.SORT_BY == "random" then
+        for i = #servers, 2, -1 do
+            local j = math.random(1, i)
+            servers[i], servers[j] = servers[j], servers[i]
+        end
+    end
+    return servers
+end
+
+-- Teleport to server with 3 retry attempts per server
+local function teleportToServer(targetPlace, server)
+    local success = false
+    local retries = 0
+
+    while not success and retries < 3 do
+        retries = retries + 1
+
+        local ok, err = pcall(function()
+            TeleportService:TeleportToPlaceInstance(
+                targetPlace,
+                server.id,
+                Player
+            )
+        end)
+
+        if ok then
+            success = true
+            updateStatus(string.format("Teleporting! Server: %s... | %d/%d", string.sub(server.id, 1, 8), server.playing, server.maxPlayers))
+            notify(string.format("Teleporting to %s... (%d/%d)", string.sub(server.id, 1, 8), server.playing, server.maxPlayers))
+        else
+            warn("[SERVER HOP] Teleport failed (try " .. retries .. "): " .. tostring(err))
+            task.wait(1)
+        end
+    end
+
+    return success
+end
+
 local hopAttempts = 0
 local isHoppingActive = false
 local isAttemptPending = false
@@ -1336,11 +1332,11 @@ local function scheduleHopRetry(delaySeconds, reason)
     if isAttemptPending then return end
     isAttemptPending = true
 
-    if hopAttempts >= MAX_HOP_TRIES then
+    if hopAttempts >= HOP_SETTINGS.MAX_RETRIES then
         isHoppingActive = false
         isAttemptPending = false
         hopAttempts = 0
-        updateStatus("Hop stopped after " .. MAX_HOP_TRIES .. " tries - staying in server")
+        updateStatus("Hop stopped after " .. HOP_SETTINGS.MAX_RETRIES .. " tries - staying in server")
         notify("Server hop stopped - will retry next cycle")
         if autoHopButton then
             autoHopButton.Text = "Auto Hop (90s): OFF"
@@ -1349,7 +1345,7 @@ local function scheduleHopRetry(delaySeconds, reason)
         return
     end
 
-    updateStatus((reason or "Retrying hop") .. " in " .. tostring(delaySeconds) .. "s (" .. hopAttempts .. "/" .. MAX_HOP_TRIES .. ")...")
+    updateStatus((reason or "Retrying hop") .. " in " .. tostring(delaySeconds) .. "s (" .. hopAttempts .. "/" .. HOP_SETTINGS.MAX_RETRIES .. ")...")
     task.delay(delaySeconds, function()
         isAttemptPending = false
         if isHoppingActive then
@@ -1361,11 +1357,11 @@ end
 function executeHopAttempt()
     if not isHoppingActive then return end
 
-    if hopAttempts >= MAX_HOP_TRIES then
+    if hopAttempts >= HOP_SETTINGS.MAX_RETRIES then
         isHoppingActive = false
         hopAttempts = 0
-        updateStatus("Hop stopped after " .. MAX_HOP_TRIES .. " tries - staying in server")
-        notify("Server hop stopped - will retry next cycle")
+        updateStatus("Hop stopped after " .. HOP_SETTINGS.MAX_RETRIES .. " tries")
+        notify("Server hop stopped - staying in server")
         if autoHopButton then
             autoHopButton.Text = "Auto Hop (90s): OFF"
             autoHopButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
@@ -1373,8 +1369,8 @@ function executeHopAttempt()
         return
     end
 
-    hopAttempts += 1
-    updateStatus("Hopping... (" .. hopAttempts .. "/" .. MAX_HOP_TRIES .. ")")
+    hopAttempts = hopAttempts + 1
+    updateStatus(string.format("Searching servers... (%d/%d)", hopAttempts, HOP_SETTINGS.MAX_RETRIES))
 
     writeHopMarker(farming, "a")
 
@@ -1394,43 +1390,57 @@ function executeHopAttempt()
         end
     end)
 
-    local servers, targetPlaceId = fetchAvailableServers()
-    targetPlaceId = targetPlaceId or game.PlaceId
+    loadVisitedServers()
+    local servers, targetPlace = getServers()
 
-    if #servers > 0 then
-        local chosen = servers[math.random(1, #servers)]
-        recordVisitedServer(chosen)
-        updateStatus("Joining " .. chosen:sub(1, 8) .. " (" .. hopAttempts .. "/" .. MAX_HOP_TRIES .. ")...")
-
-        local ok, err = pcall(function()
-            TeleportService:TeleportToPlaceInstance(targetPlaceId, chosen, Player)
-        end)
-
-        if not ok then
-            warn("[ServerHop] TeleportToPlaceInstance error: " .. tostring(err))
-            -- Fallback to standard matchmaking teleport if specific instance fails
-            pcall(function()
-                TeleportService:Teleport(targetPlaceId, Player)
-            end)
-            scheduleHopRetry(Config.HopRetryDelay, "Retrying teleport")
-            return
-        end
-
-        -- Watchdog timeout: agar 8s mein teleport nahi hua toh agla server try karo
-        local oldJob = game.JobId
-        task.delay(8, function()
-            if game.JobId == oldJob and getHRP() and isHoppingActive then
-                scheduleHopRetry(Config.HopRetryDelay, "Server full/timeout")
+    -- If all servers visited in last 20m, reset cache and retry
+    if #servers == 0 then
+        visitedServers = { [game.JobId] = true }
+        pcall(function()
+            if writefile then
+                writefile(VISITED_SERVERS_FILE, game.JobId .. "|" .. tostring(os.time()))
             end
         end)
+        servers, targetPlace = getServers()
+    end
+
+    if servers and #servers > 0 then
+        servers = sortServers(servers)
+        updateStatus(string.format("Found %d servers! Trying best...", #servers))
+
+        local hopped = false
+        for i, server in ipairs(servers) do
+            if i > 5 then break end -- try top 5 best candidate servers
+            recordVisitedServer(server.id)
+            updateStatus(string.format("Attempting %d/%d (Players: %d)...", i, math.min(#servers, 5), server.playing))
+
+            local success = teleportToServer(targetPlace, server)
+            if success then
+                hopped = true
+                -- Watchdog check
+                task.wait(8)
+                if not getHRP() or game.JobId == server.id then
+                    break
+                end
+            end
+            task.wait(HOP_SETTINGS.HOP_DELAY)
+        end
+
+        -- If specific servers failed, direct matchmaking fallback
+        if not hopped then
+            updateStatus("Servers busy - direct matchmaking hop...")
+            pcall(function()
+                TeleportService:Teleport(targetPlace, Player)
+            end)
+        end
     else
-        -- ULTIMATE FALLBACK: Roblox direct matchmaking teleport
-        -- Kabhi bhi "No open servers found" error se nahi rukega!
+        -- GUARANTEED FALLBACK: Direct matchmaking teleport
         updateStatus("Connecting open server via matchmaking...")
         local ok, err = pcall(function()
-            TeleportService:Teleport(targetPlaceId, Player)
+            TeleportService:Teleport(targetPlace or game.PlaceId, Player)
         end)
         if not ok then
+            warn("[SERVER HOP] Matchmaking teleport error: " .. tostring(err))
             scheduleHopRetry(Config.HopRetryDelay, "Matchmaking retry")
         end
     end
