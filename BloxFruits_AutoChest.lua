@@ -1200,14 +1200,16 @@ local function getServers()
     local servers = {}
     local cursor = ""
     local placeId = getTargetPlaceId() or game.PlaceId
-    local primaryUrl = string.format("https://games.roproxy.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(placeId))
-    local backupUrl = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(placeId))
+    
+    -- Try direct games.roblox.com first, then roproxy fallback
+    local baseUrl = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=Asc&limit=100"
+    local proxyUrl = "https://games.roproxy.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=Asc&limit=100"
 
     local attempts = 0
     while attempts < 5 do
         attempts = attempts + 1
         local cursorParam = (cursor and cursor ~= "") and ("&cursor=" .. cursor) or ""
-        local reqUrls = { primaryUrl .. cursorParam, backupUrl .. cursorParam }
+        local reqUrls = { baseUrl .. cursorParam, proxyUrl .. cursorParam }
         local pageData = nil
 
         for _, reqUrl in ipairs(reqUrls) do
@@ -1417,11 +1419,14 @@ function executeHopAttempt()
             local success = teleportToServer(targetPlace, server)
             if success then
                 hopped = true
-                -- Watchdog check
-                task.wait(8)
-                if not getHRP() or game.JobId == server.id then
-                    break
-                end
+                -- Watchdog check: wait up to 8s; if still in same server, retry
+                local oldJob = game.JobId
+                task.delay(8, function()
+                    if isHoppingActive and game.JobId == oldJob and getHRP() then
+                        scheduleHopRetry(Config.HopRetryDelay, "Server full/timeout")
+                    end
+                end)
+                break
             end
             task.wait(HOP_SETTINGS.HOP_DELAY)
         end
@@ -1429,9 +1434,12 @@ function executeHopAttempt()
         -- If specific servers failed, direct matchmaking fallback
         if not hopped then
             updateStatus("Servers busy - direct matchmaking hop...")
-            pcall(function()
+            local ok, err = pcall(function()
                 TeleportService:Teleport(targetPlace, Player)
             end)
+            if not ok then
+                scheduleHopRetry(Config.HopRetryDelay, "Matchmaking retry")
+            end
         end
     else
         -- GUARANTEED FALLBACK: Direct matchmaking teleport
