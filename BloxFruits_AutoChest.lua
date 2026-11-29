@@ -65,8 +65,8 @@ local Config = {
     AnchorMergeDistance = 700, -- isse kam door wali location ko duplicate maanega
     ProbeSpeed = 310,          -- island probe tween speed (safe = anti-cheat safe)
     FarTravelSpeed = 315,      -- bahut door ke chest tak ki max tween speed (anti-cheat safe)
-    ChestArriveDistance = 120, -- itne se zyada door ho toh chest claim skip (retry allowed)
-    MaxChestAttempts = 2,      -- ek chest ko max itni baar try karega
+    ChestArriveDistance = 120, -- itne se zyada door ho toh chest claim skip
+    MaxChestAttempts = 1,      -- Har chest ko sirf 1 hi baar try karega (no double jump)
     FarmButtonName = "Auto Chest Farm",
     AutoHopDelay = 90,         -- 90 seconds baad 1 baar server hop karega
     MaxHopAttempts = 10,       -- hop fail hone par max 10 tries karega
@@ -188,6 +188,7 @@ local ProbeOffsets = {
 --================ STATE ================--
 local farming = false
 local visitedChests = {}
+local visitedPositions = {}
 local chestAttempts = {}
 local islandAnchors = {}
 local islandIndex = 1
@@ -402,6 +403,35 @@ local function getChestCFrame(chest)
     return nil
 end
 
+local function isPositionVisited(pos)
+    if not pos then return false end
+    for _, vpos in ipairs(visitedPositions) do
+        if (pos - vpos).Magnitude <= 30 then
+            return true
+        end
+    end
+    return false
+end
+
+local function markChestVisited(chest)
+    if not chest then return end
+    visitedChests[chest] = true
+    if chest:IsA("Model") then
+        for _, d in ipairs(chest:GetDescendants()) do
+            visitedChests[d] = true
+        end
+    elseif chest.Parent and chest.Parent:IsA("Model") then
+        visitedChests[chest.Parent] = true
+        for _, d in ipairs(chest.Parent:GetDescendants()) do
+            visitedChests[d] = true
+        end
+    end
+    local cf = getChestCFrame(chest)
+    if cf then
+        table.insert(visitedPositions, cf.Position)
+    end
+end
+
 local function getChests()
     local chests = {}
     local seen = {}
@@ -426,6 +456,8 @@ local function getChests()
     local function add(obj)
         if not obj or seen[obj] or visitedChests[obj] then return end
         if not getChestPart(obj) then return end
+        local cf = getChestCFrame(obj)
+        if not cf or isPositionVisited(cf.Position) then return end
         seen[obj] = true
         table.insert(chests, obj)
     end
@@ -801,37 +833,29 @@ local function chestFarmLoop()
             local cf = getChestCFrame(chest)
             if cf then
                 updateStatus("Chest: " .. chest.Name)
+                -- 1 hi baar try: mark visited immediately taaki dobara jump/retry na kare
+                markChestVisited(chest)
                 setProbeAnchor(false)
                 travelToCF(cf)
-                -- Agar travel ke baad bhi chest ke paas nahi pahunche toh retry counter badhao
-                local hrp = getHRP()
-                local dist = hrp and (hrp.Position - cf.Position).Magnitude or math.huge
-                if dist > Config.ChestArriveDistance then
-                    chestAttempts[chest] = (chestAttempts[chest] or 0) + 1
-                    if chestAttempts[chest] >= Config.MaxChestAttempts then
-                        visitedChests[chest] = true -- baar-baar fail ho toh skip
-                    end
-                    task.wait(0.3)
-                else
-                    visitedChests[chest] = true
-                    chestAttempts[chest] = nil
-                    if hasTargetItem() then
-                        local got = hasTargetItem()
-                        stopFarmForItem(got)
-                        break
-                    end
-                    openChest(chest)
-                    task.wait(Config.AfterChestWait)
+
+                if hasTargetItem() then
+                    local got = hasTargetItem()
+                    stopFarmForItem(got)
+                    break
                 end
+
+                openChest(chest)
+                task.wait(Config.AfterChestWait)
             else
-                visitedChests[chest] = true -- CFrame nahi mila, dobara try mat karo
+                markChestVisited(chest)
             end
         else
             if islandTourDone then
-                updateStatus("Chests tour done - waiting respawn / 90s hop...")
+                updateStatus("Chests tour done - checking probes...")
                 visitedChests = {}
+                visitedPositions = {}
                 islandTourDone = false
-                task.wait(3)
+                task.wait(1.5)
             end
 
             local probeCF, probeName = getNextProbe()
@@ -841,10 +865,13 @@ local function chestFarmLoop()
                 setProbeAnchor(true)
                 task.wait(Config.IslandCheckWait)
             else
-                updateStatus("Waiting for 90s hop timer...")
-                task.wait(3)
+                updateStatus("Tour done - server hopping...")
+                task.wait(1)
+                serverHop()
+                break
             end
         end
+        task.wait(0.05)
     end
 end
 
@@ -1112,6 +1139,7 @@ end
 local function startChestFarm()
     farming = true
     visitedChests = {}
+    visitedPositions = {}
     chestAttempts = {}
     islandTourDone = false
     islandIndex = 1
@@ -1158,27 +1186,24 @@ local function recordVisitedServer(jobId)
     end)
 end
 
--- Fast raw fetch: direct game:HttpGet first, RoProxy fallback, request fallback
-local function fetchServerJson(placeId, sortOrder)
+-- Multi-proxy fetch with cursor pagination
+local function fetchServerJson(placeId, sortOrder, cursor)
     local order = sortOrder or "Desc"
+    local cursorParam = (cursor and cursor ~= "") and ("&cursor=" .. tostring(cursor)) or ""
     local raw = nil
 
-    -- 1. Direct game:HttpGet (fastest, standard in 99% of executors)
-    local url1 = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100"
-    local ok1, res1 = pcall(function()
-        return game:HttpGet(url1)
-    end)
-    if ok1 and res1 and #tostring(res1) > 30 then
+    -- 1. RoProxy (primary proxy for executor HTTP)
+    local urlRoProxy = "https://games.roproxy.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
+    local ok1, res1 = pcall(function() return game:HttpGet(urlRoProxy) end)
+    if ok1 and res1 and #tostring(res1) > 40 then
         raw = res1
     end
 
-    -- 2. RoProxy fallback if games.roblox.com is blocked
+    -- 2. Direct games.roblox.com fallback
     if not raw then
-        local url2 = "https://games.roproxy.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100"
-        local ok2, res2 = pcall(function()
-            return game:HttpGet(url2)
-        end)
-        if ok2 and res2 and #tostring(res2) > 30 then
+        local urlDirect = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
+        local ok2, res2 = pcall(function() return game:HttpGet(urlDirect) end)
+        if ok2 and res2 and #tostring(res2) > 40 then
             raw = res2
         end
     end
@@ -1188,14 +1213,28 @@ local function fetchServerJson(placeId, sortOrder)
         local req = (syn and syn.request) or request or http_request or (http and http.request)
         if req then
             local ok3, res3 = pcall(function()
-                return req({ Url = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100", Method = "GET" })
+                return req({
+                    Url = urlRoProxy,
+                    Method = "GET",
+                    Headers = { ["User-Agent"] = "Roblox/WinInet" }
+                })
             end)
             if ok3 and res3 then
                 local b = res3.Body or res3.body
-                if b and #tostring(b) > 30 then
+                if b and #tostring(b) > 40 then
                     raw = b
                 end
             end
+        end
+    end
+
+    -- 4. AllOrigins proxy fallback
+    if not raw then
+        local target = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=" .. order .. "&limit=100" .. cursorParam
+        local allOriginsUrl = "https://api.allorigins.win/raw?url=" .. HttpService:UrlEncode(target)
+        local ok4, res4 = pcall(function() return game:HttpGet(allOriginsUrl) end)
+        if ok4 and res4 and #tostring(res4) > 40 then
+            raw = res4
         end
     end
 
@@ -1203,8 +1242,8 @@ local function fetchServerJson(placeId, sortOrder)
         local ok, decoded = pcall(function()
             return HttpService:JSONDecode(raw)
         end)
-        if ok and type(decoded) == "table" and type(decoded.data) == "table" then
-            return decoded.data
+        if ok and type(decoded) == "table" then
+            return decoded
         end
     end
     return nil
@@ -1213,59 +1252,77 @@ end
 local function fetchAvailableServers()
     loadVisitedServers()
     local servers = {}
-    local placeId = game.PlaceId
+    local placeId = getTargetPlaceId() or game.PlaceId
 
     local function parseList(serverList)
-        if not serverList then return end
+        if not serverList or type(serverList) ~= "table" then return end
         for _, s in ipairs(serverList) do
             local sid = tostring(s.id)
             local playing = tonumber(s.playing) or 0
             local max = tonumber(s.maxPlayers) or 12
 
-            -- Active public servers with open slots:
-            -- Not current server, not visited in last 20m, at least 3 players (not dying/closing), and has room
+            -- Any server with space (playing < max) is valid
+            -- Low player servers are preferred for chest farming
             if sid ~= game.JobId and not visitedServers[sid] then
-                if playing >= 3 and playing < max then
-                    table.insert(servers, sid)
+                if playing < max then
+                    table.insert(servers, { id = sid, playing = playing })
                 end
             end
         end
     end
 
-    -- Try Descending first (active, full lobbies with open slots)
-    local dataDesc = fetchServerJson(placeId, "Desc")
-    parseList(dataDesc)
-
-    -- If not enough, try Ascending (lower player count)
-    if #servers < 5 then
-        local dataAsc = fetchServerJson(placeId, "Asc")
-        parseList(dataAsc)
-    end
-
-    -- If canonical place ID is different, try canonical place ID
-    if #servers == 0 then
-        local canonicalId = getTargetPlaceId()
-        if canonicalId and canonicalId ~= placeId then
-            local dataCan = fetchServerJson(canonicalId, "Desc") or fetchServerJson(canonicalId, "Asc")
-            if dataCan then
-                placeId = canonicalId
-                parseList(dataCan)
+    -- Page 1: Descending
+    local p1 = fetchServerJson(placeId, "Desc")
+    if p1 and p1.data then
+        parseList(p1.data)
+        -- If page 1 was mostly full, fetch page 2
+        if #servers < 10 and p1.nextPageCursor then
+            local p2 = fetchServerJson(placeId, "Desc", p1.nextPageCursor)
+            if p2 and p2.data then
+                parseList(p2.data)
             end
         end
     end
 
-    -- If all known servers were visited in last 20m, reset cache (keep current server) and retry
-    if #servers == 0 then
+    -- If still under 6 servers, try Ascending (lower player count)
+    if #servers < 6 then
+        local asc1 = fetchServerJson(placeId, "Asc")
+        if asc1 and asc1.data then
+            parseList(asc1.data)
+            if #servers < 10 and asc1.nextPageCursor then
+                local asc2 = fetchServerJson(placeId, "Asc", asc1.nextPageCursor)
+                if asc2 and asc2.data then
+                    parseList(asc2.data)
+                end
+            end
+        end
+    end
+
+    -- If placeId differed from canonical, try canonical
+    if #servers == 0 and placeId ~= game.PlaceId then
+        local alt = fetchServerJson(game.PlaceId, "Desc") or fetchServerJson(game.PlaceId, "Asc")
+        if alt and alt.data then
+            placeId = game.PlaceId
+            parseList(alt.data)
+        end
+    end
+
+    -- If all servers visited in last 20m, reset cache and retry
+    if #servers == 0 and p1 and p1.data then
         visitedServers = { [game.JobId] = true }
         pcall(function()
             if writefile then
                 writefile(VISITED_SERVERS_FILE, game.JobId .. "|" .. tostring(os.time()))
             end
         end)
-        parseList(dataDesc)
+        parseList(p1.data)
     end
 
-    return servers, placeId
+    local resultIds = {}
+    for _, s in ipairs(servers) do
+        table.insert(resultIds, s.id)
+    end
+    return resultIds, placeId
 end
 
 local MAX_HOP_TRIES = 10
@@ -1286,7 +1343,7 @@ local function scheduleHopRetry(delaySeconds, reason)
         updateStatus("Hop stopped after " .. MAX_HOP_TRIES .. " tries - staying in server")
         notify("Server hop stopped - will retry next cycle")
         if autoHopButton then
-            autoHopButton.Text = "6. Auto Hop: Retrying"
+            autoHopButton.Text = "Auto Hop (90s): OFF"
             autoHopButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
         end
         return
@@ -1310,7 +1367,7 @@ function executeHopAttempt()
         updateStatus("Hop stopped after " .. MAX_HOP_TRIES .. " tries - staying in server")
         notify("Server hop stopped - will retry next cycle")
         if autoHopButton then
-            autoHopButton.Text = "6. Auto Hop: Retrying"
+            autoHopButton.Text = "Auto Hop (90s): OFF"
             autoHopButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
         end
         return
@@ -1351,7 +1408,11 @@ function executeHopAttempt()
 
         if not ok then
             warn("[ServerHop] TeleportToPlaceInstance error: " .. tostring(err))
-            scheduleHopRetry(Config.HopRetryDelay, "Teleport call failed")
+            -- Fallback to standard matchmaking teleport if specific instance fails
+            pcall(function()
+                TeleportService:Teleport(targetPlaceId, Player)
+            end)
+            scheduleHopRetry(Config.HopRetryDelay, "Retrying teleport")
             return
         end
 
@@ -1363,8 +1424,15 @@ function executeHopAttempt()
             end
         end)
     else
-        updateStatus("No servers found - retrying...")
-        scheduleHopRetry(Config.HopRetryDelay, "No open servers found")
+        -- ULTIMATE FALLBACK: Roblox direct matchmaking teleport
+        -- Kabhi bhi "No open servers found" error se nahi rukega!
+        updateStatus("Connecting open server via matchmaking...")
+        local ok, err = pcall(function()
+            TeleportService:Teleport(targetPlaceId, Player)
+        end)
+        if not ok then
+            scheduleHopRetry(Config.HopRetryDelay, "Matchmaking retry")
+        end
     end
 end
 
