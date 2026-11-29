@@ -1,5 +1,10 @@
--- Blox Fruits Auto Chest + Mod Menu
+-- Blox Fruits Auto Chest + Mod Menu (VayuHub v7)
 -- Executor script (Delta/Solara/Xeno/Fluxus etc.)
+
+-- Wait for game to finish loading
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
 
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
@@ -13,6 +18,39 @@ local RunService = game:GetService("RunService")
 
 local Player = Players.LocalPlayer
 local getgenv = getgenv or function() return _G end
+
+-- Blox Fruits native Notification Module
+local NotificationModule = nil
+pcall(function()
+    NotificationModule = require(ReplicatedStorage:WaitForChild("Notification", 3))
+end)
+
+-- Auto Team Selection (Marines)
+local function autoSelectTeam()
+    pcall(function()
+        local commF = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
+        if commF then
+            commF:InvokeServer("SetTeam", "Marines")
+        end
+    end)
+end
+task.spawn(autoSelectTeam)
+
+-- Global counters & item helpers
+local chestsCollected = 0
+
+local function hasSpecificItem(itemName)
+    for _, container in ipairs({ Player:FindFirstChild("Backpack"), Player.Character }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item.Name == itemName then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
 
 --================ CONFIG ================--
 local Config = {
@@ -40,6 +78,9 @@ local TargetItems = {
     ["Fist of Darkness"] = true,
     ["God's Chalice"] = true,
     ["Gods Chalice"] = true,
+    ["HolyGrail"] = true,
+    ["Holy Grail"] = true,
+    ["Sweet Chalice"] = true,
 }
 
 --================ SEA / PLACE IDS ================--
@@ -198,12 +239,23 @@ end
 
 local function notify(text)
     updateStatus(text)
-    pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification", {
-            Title = "Blox Fruits Mod",
-            Text = text,
-            Duration = 3,
-        })
+    task.spawn(function()
+        local shown = false
+        if NotificationModule then
+            pcall(function()
+                NotificationModule.new("<Color=Cyan>" .. tostring(text) .. "<Color=/>"):Display()
+                shown = true
+            end)
+        end
+        if not shown then
+            pcall(function()
+                game:GetService("StarterGui"):SetCore("SendNotification", {
+                    Title = "VayuHub",
+                    Text = tostring(text):gsub("<[^>]+>", ""),
+                    Duration = 3,
+                })
+            end)
+        end
     end)
 end
 
@@ -230,7 +282,7 @@ local function setProbeAnchor(state)
 end
 
 local function hasTargetItem()
-    local containers = { Player.Backpack, Player.Character }
+    local containers = { Player:FindFirstChild("Backpack"), Player.Character }
     for _, container in ipairs(containers) do
         if container then
             for _, item in ipairs(container:GetChildren()) do
@@ -254,7 +306,11 @@ local function stopFarmForItem(itemName)
         farmButton.Text = "Auto Chest Farm: OFF"
         farmButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
     end
-    notify("Got " .. itemName .. " - chest farm stopped, going safe zone")
+    if itemName == "God's Chalice" or itemName == "Gods Chalice" or itemName == "HolyGrail" or itemName == "Holy Grail" then
+        notify("Ngừng lại vì có Chén Thánh! (" .. itemName .. " found)")
+    else
+        notify("Got " .. itemName .. " - chest farm stopped, going safe zone")
+    end
     task.spawn(function()
         task.wait(0.4)
         local cf = nearestSafeZoneCF()
@@ -350,13 +406,16 @@ local function getChests()
     local chests = {}
     local seen = {}
     local chestModels = Workspace:FindFirstChild("ChestModels")
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
 
     local function inChestModels(inst)
         if chestModels ~= nil and inst:IsDescendantOf(chestModels) then return true end
+        if locations ~= nil and inst:IsDescendantOf(locations) then return true end
         local p = inst.Parent
         while p and p ~= Workspace do
             local n = p.Name:lower()
-            if n == "chestmodels" or n == "chests" or n == "chest" then
+            if n == "chestmodels" or n == "chests" or n == "chest" or n == "locations" then
                 return true
             end
             p = p.Parent
@@ -369,6 +428,17 @@ local function getChests()
         if not getChestPart(obj) then return end
         seen[obj] = true
         table.insert(chests, obj)
+    end
+
+    -- Check _WorldOrigin.Locations first (fast lookup for island chests)
+    if locations then
+        for _, obj in ipairs(locations:GetDescendants()) do
+            if obj:IsA("BasePart") and isChestName(obj.Name) then
+                add(obj)
+            elseif obj:IsA("Model") and isChestName(obj.Name) then
+                add(obj)
+            end
+        end
     end
 
     -- Actual chest parts (Chest1/Chest2/Chest3 etc.) can be nested anywhere in Workspace
@@ -606,6 +676,9 @@ local function openChest(chest)
             if firetouchinterest then
                 firetouchinterest(hrp, part, 0)
                 firetouchinterest(part, hrp, 0)
+                task.wait(0.05)
+                firetouchinterest(hrp, part, 1)
+                firetouchinterest(part, hrp, 1)
             end
         end)
     end
@@ -618,6 +691,7 @@ local function openChest(chest)
             end
         end
     end)
+    chestsCollected = chestsCollected + 1
     task.wait(Config.ChestOpenWait)
 end
 
@@ -1387,12 +1461,18 @@ end)
 --================ AUTO SERVER HOP (1x hop after 90 seconds) ================--
 local autoHopEnabled = true
 local autoHopButton = nil
+local updateAutoHopRow = nil
 
 local function updateAutoHopButton()
     if autoHopButton then
         if not autoHopEnabled then
-            autoHopButton.Text = "6. Auto Hop (90s): OFF"
+            autoHopButton.Text = "Auto Hop (90s): OFF"
             autoHopButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
+            if updateAutoHopRow then updateAutoHopRow("OFF") end
+        else
+            autoHopButton.Text = "Auto Hop (90s): ON"
+            autoHopButton.BackgroundColor3 = Color3.fromRGB(60, 200, 90)
+            if updateAutoHopRow then updateAutoHopRow("ON") end
         end
     end
 end
@@ -1405,8 +1485,11 @@ local function autoHopLoop()
             elapsed += 1
             local left = Config.AutoHopDelay - elapsed
             if autoHopButton then
-                autoHopButton.Text = "6. Auto Hop: " .. left .. "s"
+                autoHopButton.Text = "Auto Hop: " .. left .. "s"
                 autoHopButton.BackgroundColor3 = Color3.fromRGB(60, 200, 90)
+            end
+            if updateAutoHopRow then
+                updateAutoHopRow(tostring(left) .. "s")
             end
         end
     end
@@ -1414,9 +1497,10 @@ local function autoHopLoop()
     if autoHopEnabled and not autoHopDone and not isHoppingActive then
         autoHopDone = true
         if autoHopButton then
-            autoHopButton.Text = "6. Auto Hop: Hopping..."
+            autoHopButton.Text = "Auto Hop: Hopping..."
             autoHopButton.BackgroundColor3 = Color3.fromRGB(200, 140, 40)
         end
+        if updateAutoHopRow then updateAutoHopRow("Hopping...") end
         notify("90s reached - hopping to new server...")
         serverHop()
     end
@@ -1470,19 +1554,6 @@ local function checkServerHopMarker()
 end
 
 --================ FIST OF DARKNESS / SECRET LAB ================--
-local function hasSpecificItem(itemName)
-    for _, container in ipairs({ Player.Backpack, Player.Character }) do
-        if container then
-            for _, item in ipairs(container:GetChildren()) do
-                if item.Name == itemName then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
 local function findLabTarget()
     local map = Workspace:FindFirstChild("Map") or Workspace
     local keywords = { "secret", "order", "microchip", "core", "fist", "darkness", "cyborg", "pod", "tube" }
@@ -1611,83 +1682,326 @@ local function insertFistOfDarkness()
     end
 end
 
+--================ ACCOUNT INVENTORY & STATUS HELPERS ================--
+local inventoryCache = nil
+local lastInvTime = 0
+
+local function getInventoryList()
+    if inventoryCache and (os.time() - lastInvTime < 8) then
+        return inventoryCache
+    end
+    pcall(function()
+        local commF = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
+        if commF then
+            inventoryCache = commF:InvokeServer("getInventory")
+            lastInvTime = os.time()
+        end
+    end)
+    return inventoryCache or {}
+end
+
+local function checkAccountItem(name)
+    -- Check backpack & character first
+    for _, container in ipairs({ Player:FindFirstChild("Backpack"), Player.Character }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item.Name:lower():find(name:lower(), 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+    -- Check inventory remote cache
+    local inv = getInventoryList()
+    if type(inv) == "table" then
+        for _, item in pairs(inv) do
+            local itemName = (type(item) == "table" and (item.Name or item.name)) or tostring(item)
+            if type(itemName) == "string" and itemName:lower():find(name:lower(), 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function checkLeverStatus()
+    local ok, res = pcall(function()
+        local commF = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
+        if commF then
+            return commF:InvokeServer("CheckLever")
+        end
+    end)
+    if ok and res then return true end
+    local map = Workspace:FindFirstChild("Map")
+    if map and map:FindFirstChild("Lever") then
+        return true
+    end
+    return false
+end
+
 --================ GUI ================--
 local function buildGUI()
     local playerGui = Player:FindFirstChild("PlayerGui") or Player:WaitForChild("PlayerGui")
-    local old = playerGui:FindFirstChild("BloxFruitModMenu")
-    if old then old:Destroy() end
+    local oldMain = playerGui:FindFirstChild("VayuHubUI") or playerGui:FindFirstChild("GravityHubUI") or playerGui:FindFirstChild("BloxFruitModMenu")
+    if oldMain then oldMain:Destroy() end
 
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "BloxFruitModMenu"
-    gui.ResetOnSpawn = false
-    gui.DisplayOrder = 999
-    gui.Parent = playerGui
+    -- CoreGui floating toggle button
+    local toggleGuiName = "VayuHubToggle"
+    local oldToggle = CoreGui:FindFirstChild(toggleGuiName) or playerGui:FindFirstChild(toggleGuiName)
+    if oldToggle then oldToggle:Destroy() end
 
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(0, 280, 0, 384)
-    frame.Position = UDim2.new(0.5, -140, 0.5, -192)
-    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-    frame.BorderSizePixel = 0
-    frame.Active = true
-    frame.Parent = gui
+    local toggleGui = Instance.new("ScreenGui")
+    toggleGui.Name = toggleGuiName
+    toggleGui.ResetOnSpawn = false
+    toggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = frame
+    local okParent = pcall(function() toggleGui.Parent = CoreGui end)
+    if not okParent or not toggleGui.Parent then
+        toggleGui.Parent = playerGui
+    end
 
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, 0, 0, 34)
-    title.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
-    title.Text = "Blox Fruits Mod Menu"
-    title.TextColor3 = Color3.fromRGB(255, 255, 255)
-    title.Font = Enum.Font.GothamBold
-    title.TextSize = 16
-    title.Parent = frame
-    local titleCorner = Instance.new("UICorner")
-    titleCorner.CornerRadius = UDim.new(0, 10)
-    titleCorner.Parent = title
+    local toggleFrame = Instance.new("Frame")
+    toggleFrame.Name = "ToggleCircle"
+    toggleFrame.Parent = toggleGui
+    toggleFrame.AnchorPoint = Vector2.new(0, 0)
+    toggleFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    toggleFrame.BackgroundTransparency = 0.1
+    toggleFrame.Position = UDim2.new(0, 20, 0.15, 0)
+    toggleFrame.Size = UDim2.new(0, 50, 0, 50)
+    toggleFrame.Active = true
 
-    statusLabel = Instance.new("TextLabel")
-    statusLabel.Size = UDim2.new(1, -20, 0, 20)
-    statusLabel.Position = UDim2.new(0, 10, 0, 40)
-    statusLabel.BackgroundTransparency = 1
-    statusLabel.Text = "Ready"
-    statusLabel.TextColor3 = Color3.fromRGB(180, 220, 255)
-    statusLabel.Font = Enum.Font.Gotham
-    statusLabel.TextSize = 12
-    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-    statusLabel.Parent = frame
+    local toggleCorner = Instance.new("UICorner", toggleFrame)
+    toggleCorner.CornerRadius = UDim.new(1, 0) -- Circle
 
-    local function makeButton(text, y, color, callback)
-        local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(1, -20, 0, 34)
-        btn.Position = UDim2.new(0, 10, 0, y)
+    local toggleStroke = Instance.new("UIStroke", toggleFrame)
+    toggleStroke.Color = Color3.fromRGB(170, 0, 255)
+    toggleStroke.Thickness = 2
+
+    local toggleImage = Instance.new("ImageLabel", toggleFrame)
+    toggleImage.Name = "ToggleImage"
+    toggleImage.AnchorPoint = Vector2.new(0.5, 0.5)
+    toggleImage.Position = UDim2.new(0.5, 0, 0.5, 0)
+    toggleImage.Size = UDim2.new(0, 36, 0, 36)
+    toggleImage.BackgroundTransparency = 1
+    toggleImage.Image = "rbxassetid://102593822572053"
+
+    local toggleButton = Instance.new("TextButton", toggleFrame)
+    toggleButton.Name = "ToggleButton"
+    toggleButton.Size = UDim2.new(1, 0, 1, 0)
+    toggleButton.BackgroundTransparency = 1
+    toggleButton.Text = ""
+
+    local tweenInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local fadeIn = TweenService:Create(toggleFrame, tweenInfo, { BackgroundTransparency = 0.35 })
+    local fadeOut = TweenService:Create(toggleFrame, tweenInfo, { BackgroundTransparency = 0.1 })
+    toggleButton.MouseEnter:Connect(function() fadeIn:Play() end)
+    toggleButton.MouseLeave:Connect(function() fadeOut:Play() end)
+
+    -- Dragging support for floating circle
+    local tDragging = false
+    local tDragStart, tStartPos
+    toggleButton.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            tDragging = true
+            tDragStart = input.Position
+            tStartPos = toggleFrame.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if tDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - tDragStart
+            toggleFrame.Position = UDim2.new(tStartPos.X.Scale, tStartPos.X.Offset + delta.X, tStartPos.Y.Scale, tStartPos.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            tDragging = false
+        end
+    end)
+
+    -- Main Status Overlay UI
+    local mainGui = Instance.new("ScreenGui")
+    mainGui.Name = "VayuHubUI"
+    mainGui.ResetOnSpawn = false
+    mainGui.DisplayOrder = 999
+    mainGui.Parent = playerGui
+
+    local backdrop = Instance.new("Frame", mainGui)
+    backdrop.Name = "Backdrop"
+    backdrop.Size = UDim2.new(1, 0, 1, 0)
+    backdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    backdrop.BackgroundTransparency = 0.55
+    backdrop.ZIndex = 0
+    backdrop.Visible = true
+
+    local mainWindow = Instance.new("Frame", mainGui)
+    mainWindow.Name = "MainWindow"
+    mainWindow.Size = UDim2.new(0, 520, 0, 375)
+    mainWindow.Position = UDim2.new(0.5, -260, 0.5, -187)
+    mainWindow.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    mainWindow.BackgroundTransparency = 0.15
+    mainWindow.BorderSizePixel = 0
+    mainWindow.Active = true
+    mainWindow.ZIndex = 1
+
+    local windowCorner = Instance.new("UICorner", mainWindow)
+    windowCorner.CornerRadius = UDim.new(0, 8)
+
+    local windowStroke = Instance.new("UIStroke", mainWindow)
+    windowStroke.Color = Color3.fromRGB(170, 0, 255)
+    windowStroke.Thickness = 2
+
+    local titleLabel = Instance.new("TextLabel", mainWindow)
+    titleLabel.Size = UDim2.new(1, -70, 0, 36)
+    titleLabel.Position = UDim2.new(0, 20, 0, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text = "VayuHub - Auto Collect Chest"
+    titleLabel.TextColor3 = Color3.fromRGB(200, 150, 255)
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.TextSize = 16
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+    local closeBtn = Instance.new("TextButton", mainWindow)
+    closeBtn.Size = UDim2.new(0, 26, 0, 26)
+    closeBtn.Position = UDim2.new(1, -36, 0, 5)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(50, 25, 35)
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 120, 120)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 13
+    local closeCorner = Instance.new("UICorner", closeBtn)
+    closeCorner.CornerRadius = UDim.new(0, 6)
+    closeBtn.MouseButton1Click:Connect(function()
+        mainWindow.Visible = false
+        backdrop.Visible = false
+    end)
+
+    local divider = Instance.new("Frame", mainWindow)
+    divider.Size = UDim2.new(1, -40, 0, 1)
+    divider.Position = UDim2.new(0, 20, 0, 38)
+    divider.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    divider.BackgroundTransparency = 0.3
+    divider.BorderSizePixel = 0
+
+    local contentFrame = Instance.new("Frame", mainWindow)
+    contentFrame.Size = UDim2.new(1, -40, 0, 224)
+    contentFrame.Position = UDim2.new(0, 20, 0, 44)
+    contentFrame.BackgroundTransparency = 1
+
+    -- Left: Account Stats
+    local statsFrame = Instance.new("Frame", contentFrame)
+    statsFrame.Size = UDim2.new(0.5, -8, 1, 0)
+    statsFrame.Position = UDim2.new(0, 0, 0, 0)
+    statsFrame.BackgroundTransparency = 1
+
+    local statsHeader = Instance.new("TextLabel", statsFrame)
+    statsHeader.Size = UDim2.new(1, 0, 0, 20)
+    statsHeader.BackgroundTransparency = 1
+    statsHeader.Text = "Account Stats"
+    statsHeader.TextColor3 = Color3.fromRGB(200, 0, 255)
+    statsHeader.Font = Enum.Font.GothamBold
+    statsHeader.TextSize = 14
+    statsHeader.TextXAlignment = Enum.TextXAlignment.Center
+
+    local statsLayout = Instance.new("UIListLayout", statsFrame)
+    statsLayout.Padding = UDim.new(0, 2)
+    statsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- Right: Account Items
+    local itemsFrame = Instance.new("Frame", contentFrame)
+    itemsFrame.Size = UDim2.new(0.5, -8, 1, 0)
+    itemsFrame.Position = UDim2.new(0.5, 8, 0, 0)
+    itemsFrame.BackgroundTransparency = 1
+
+    local itemsHeader = Instance.new("TextLabel", itemsFrame)
+    itemsHeader.Size = UDim2.new(1, 0, 0, 20)
+    itemsHeader.BackgroundTransparency = 1
+    itemsHeader.Text = "Account Items"
+    itemsHeader.TextColor3 = Color3.fromRGB(200, 0, 255)
+    itemsHeader.Font = Enum.Font.GothamBold
+    itemsHeader.TextSize = 14
+    itemsHeader.TextXAlignment = Enum.TextXAlignment.Center
+
+    local itemsLayout = Instance.new("UIListLayout", itemsFrame)
+    itemsLayout.Padding = UDim.new(0, 2)
+    itemsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- Row Builder
+    local function addStatusRow(parent, labelName, value)
+        local row = Instance.new("TextLabel", parent)
+        row.BackgroundTransparency = 1
+        row.Size = UDim2.new(1, 0, 0, 18)
+        row.Font = Enum.Font.Gotham
+        row.TextSize = 12
+        row.TextXAlignment = Enum.TextXAlignment.Left
+
+        local function updateVal(newVal)
+            row.Text = tostring(labelName) .. ": " .. tostring(newVal)
+            if newVal == true or newVal == "true" or newVal == "ON" or newVal == "Owned" or newVal == "Unlocked" or newVal == "Yes" then
+                row.TextColor3 = Color3.fromRGB(110, 255, 140)
+            elseif newVal == false or newVal == "false" or newVal == "OFF" or newVal == "Not Owned" or newVal == "Locked" or newVal == "No" then
+                row.TextColor3 = Color3.fromRGB(255, 110, 110)
+            else
+                row.TextColor3 = Color3.fromRGB(230, 230, 230)
+            end
+        end
+        updateVal(value)
+        return row, updateVal
+    end
+
+    -- Stats Rows
+    local _, updateLevelRow = addStatusRow(statsFrame, "Level", "--")
+    local _, updateBeliRow = addStatusRow(statsFrame, "Beli", "--")
+    local _, updateFragRow = addStatusRow(statsFrame, "Fragments", "--")
+    local _, updateSeaRow = addStatusRow(statsFrame, "Current Sea", "--")
+    local _, updateUptimeRow = addStatusRow(statsFrame, "Server Age", "--")
+    local _, updHopRow = addStatusRow(statsFrame, "Auto Hop Timer", "90s")
+    updateAutoHopRow = updHopRow
+    local _, updateChestsRow = addStatusRow(statsFrame, "Chests Claimed", 0)
+    local statusRow, updateStatusTextRow = addStatusRow(statsFrame, "Status", "Ready")
+    statusLabel = statusRow
+
+    -- Items Rows
+    local _, updateFarmItem = addStatusRow(itemsFrame, "Auto Farm Chest", false)
+    local _, updateGodhuman = addStatusRow(itemsFrame, "GodHuman", false)
+    local _, updateCDK = addStatusRow(itemsFrame, "Cursed Dual Katana", false)
+    local _, updateValk = addStatusRow(itemsFrame, "Valkyrie Helm", false)
+    local _, updateGuitar = addStatusRow(itemsFrame, "Skull Guitar", false)
+    local _, updateFractal = addStatusRow(itemsFrame, "Mirror Fractal", false)
+    local _, updateLever = addStatusRow(itemsFrame, "Pull Lever", false)
+    local _, updateFOD = addStatusRow(itemsFrame, "Fist of Darkness", false)
+    local _, updateChalice = addStatusRow(itemsFrame, "God's Chalice", false)
+
+    -- Bottom Action Bar
+    local actionsFrame = Instance.new("Frame", mainWindow)
+    actionsFrame.Size = UDim2.new(1, -40, 0, 94)
+    actionsFrame.Position = UDim2.new(0, 20, 0, 272)
+    actionsFrame.BackgroundTransparency = 1
+
+    local function makeButton(parent, text, pos, size, color, callback)
+        local btn = Instance.new("TextButton", parent)
+        btn.Position = pos
+        btn.Size = size
         btn.BackgroundColor3 = color
         btn.Text = text
         btn.TextColor3 = Color3.fromRGB(255, 255, 255)
         btn.Font = Enum.Font.GothamBold
-        btn.TextSize = 13
-        btn.Parent = frame
-        local c = Instance.new("UICorner")
-        c.CornerRadius = UDim.new(0, 8)
-        c.Parent = btn
+        btn.TextSize = 12
+        local c = Instance.new("UICorner", btn)
+        c.CornerRadius = UDim.new(0, 6)
         btn.MouseButton1Click:Connect(function()
             task.spawn(callback)
         end)
         return btn
     end
 
-    makeButton("1. Dark Arena (Sea 2)", 68, Color3.fromRGB(90, 90, 160), teleportDarkArena)
-    makeButton("2. Castle on the Sea", 108, Color3.fromRGB(160, 90, 90), teleportCastleOnSea)
-    makeButton("3. Safe Zone", 148, Color3.fromRGB(70, 140, 90), teleportSafeZone)
-    makeButton("4. Fist of Darkness Lab", 188, Color3.fromRGB(140, 80, 160), insertFistOfDarkness)
-    makeButton("5. Server Hop (Now)", 228, Color3.fromRGB(200, 140, 40), serverHop)
-
-    farmButton = makeButton("Auto Chest Farm: OFF", 268, Color3.fromRGB(220, 60, 60), function()
+    -- Row 1: Farm Toggle & Auto Hop Toggle
+    farmButton = makeButton(actionsFrame, "Auto Chest Farm: OFF", UDim2.new(0, 0, 0, 0), UDim2.new(0.5, -5, 0, 42), Color3.fromRGB(220, 60, 60), function()
         if farming then
             farming = false
             farmButton.Text = "Auto Chest Farm: OFF"
             farmButton.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
+            updateFarmItem(false)
             updateStatus("Chest farm stopped")
             if activeTween then
                 pcall(function() activeTween:Cancel() end)
@@ -1695,54 +2009,99 @@ local function buildGUI()
             end
             setProbeAnchor(false)
         else
+            updateFarmItem(true)
             startChestFarm()
         end
     end)
 
-    autoHopButton = makeButton("6. Auto Hop: 90s", 310, Color3.fromRGB(60, 200, 90), function()
+    autoHopButton = makeButton(actionsFrame, "Auto Hop (90s): ON", UDim2.new(0.5, 5, 0, 0), UDim2.new(0.5, -5, 0, 42), Color3.fromRGB(60, 200, 90), function()
         autoHopEnabled = not autoHopEnabled
         updateAutoHopButton()
         updateStatus(autoHopEnabled and "Auto hop ON (after 90s)" or "Auto hop OFF")
     end)
-    updateAutoHopButton()
 
-    serverAgeLabel = Instance.new("TextLabel")
-    serverAgeLabel.Size = UDim2.new(1, -20, 0, 16)
-    serverAgeLabel.Position = UDim2.new(0, 10, 0, 352)
-    serverAgeLabel.BackgroundTransparency = 1
-    serverAgeLabel.Text = "Server Age: --"
-    serverAgeLabel.TextColor3 = Color3.fromRGB(140, 220, 160)
-    serverAgeLabel.Font = Enum.Font.Gotham
-    serverAgeLabel.TextSize = 12
-    serverAgeLabel.TextXAlignment = Enum.TextXAlignment.Left
-    serverAgeLabel.Parent = frame
+    -- Row 2: 4 Action Buttons
+    makeButton(actionsFrame, "Server Hop", UDim2.new(0, 0, 0, 48), UDim2.new(0.25, -4, 0, 36), Color3.fromRGB(200, 140, 40), serverHop)
+    makeButton(actionsFrame, "Safe Zone", UDim2.new(0.25, 2, 0, 48), UDim2.new(0.25, -4, 0, 36), Color3.fromRGB(70, 140, 90), teleportSafeZone)
+    makeButton(actionsFrame, "FOD Lab", UDim2.new(0.5, 2, 0, 48), UDim2.new(0.25, -4, 0, 36), Color3.fromRGB(140, 80, 160), insertFistOfDarkness)
 
-    task.spawn(function()
-        while serverAgeLabel and serverAgeLabel.Parent do
-            serverAgeLabel.Text = "Server Age: " .. formatUptime(getEstimatedServerAge()) .. " (est)"
-            task.wait(1)
+    local targetPlace = getTargetPlaceId()
+    local seaId = SeaByPlace[targetPlace] or SeaByPlace[game.PlaceId] or 1
+    local destName = (seaId == 3 and "Castle Sea") or (seaId == 2 and "Dark Arena") or "Middle Town"
+    local destCallback = (seaId == 3 and teleportCastleOnSea) or (seaId == 2 and teleportDarkArena) or teleportSafeZone
+
+    makeButton(actionsFrame, destName, UDim2.new(0.75, 4, 0, 48), UDim2.new(0.25, -4, 0, 36), Color3.fromRGB(90, 90, 160), destCallback)
+
+    -- Toggle visibility by button or LeftControl / RightControl
+    local function toggleMenu()
+        mainWindow.Visible = not mainWindow.Visible
+        backdrop.Visible = mainWindow.Visible
+    end
+    toggleButton.MouseButton1Click:Connect(toggleMenu)
+
+    UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+            toggleMenu()
         end
     end)
 
-    -- Drag support
+    -- Drag support for main window
     local dragging = false
     local dragStart, startPos
-    frame.InputBegan:Connect(function(input)
+    mainWindow.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
-            startPos = frame.Position
+            startPos = mainWindow.Position
         end
     end)
     UserInputService.InputChanged:Connect(function(input)
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
-            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            mainWindow.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
         end
     end)
     UserInputService.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
+        end
+    end)
+
+    -- Live refresh loop for account stats & items
+    task.spawn(function()
+        while mainGui and mainGui.Parent do
+            pcall(function()
+                local d = Player:FindFirstChild("Data")
+                if d and d:FindFirstChild("Level") then
+                    updateLevelRow(tostring(d.Level.Value))
+                end
+                if d and d:FindFirstChild("Beli") then
+                    local b = d.Beli.Value
+                    updateBeliRow("$" .. tostring(b):reverse():gsub("%d%d%d", "%1,"):reverse():gsub("^,", ""))
+                end
+                if d and d:FindFirstChild("Fragments") then
+                    updateFragRow("ƒ " .. tostring(d.Fragments.Value))
+                end
+
+                local s = getTargetPlaceId()
+                local seaNum = SeaByPlace[s] or SeaByPlace[game.PlaceId] or 1
+                updateSeaRow("Sea " .. tostring(seaNum))
+                updateUptimeRow(formatUptime(getEstimatedServerAge()))
+                updateChestsRow(chestsCollected)
+
+                -- Update items
+                updateFarmItem(farming)
+                updateGodhuman(checkAccountItem("Godhuman") or checkAccountItem("God Human"))
+                updateCDK(checkAccountItem("Cursed Dual Katana") or checkAccountItem("CDK"))
+                updateValk(checkAccountItem("Valkyrie Helm") or checkAccountItem("Valkyrie Helmet"))
+                updateGuitar(checkAccountItem("Soul Guitar") or checkAccountItem("Skull Guitar"))
+                updateFractal(checkAccountItem("Mirror Fractal"))
+                updateLever(checkLeverStatus())
+                updateFOD(hasSpecificItem("Fist of Darkness"))
+                updateChalice(hasSpecificItem("God's Chalice") or hasSpecificItem("Gods Chalice") or hasSpecificItem("HolyGrail") or hasSpecificItem("Holy Grail"))
+            end)
+            task.wait(2)
         end
     end)
 end
@@ -1773,9 +2132,44 @@ UserInputService.InputChanged:Connect(function(input)
     end
 end)
 
+--================ CHARACTER ADDED & RESPAWN HOOK ================--
+local function onCharacterAdded(char)
+    autoSelectTeam()
+    pcall(function()
+        char:WaitForChild("HumanoidRootPart", 5)
+    end)
+    if farming then
+        task.wait(0.5)
+        setNoclip(true)
+    end
+end
+Player.CharacterAdded:Connect(onCharacterAdded)
+
 --================ BOOT ================--
 buildGUI()
 task.spawn(autoHopLoop)
 checkServerHopMarker()
+
+-- Startup Notifications & Prompt from Hint Script
+task.spawn(function()
+    pcall(function()
+        if NotificationModule then
+            NotificationModule.new("<Color=Cyan>Welcome To : VayuHub<Color=/>"):Display()
+            task.wait(0.5)
+            NotificationModule.new("<Color=Cyan>Script Auto Farm Chest Blox Fruit...!<Color=/>"):Display()
+        end
+    end)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "Yes Or No",
+            Text = "U want reset Config?",
+            Icon = "rbxassetid://102593822572053",
+            Duration = 5,
+            Button1 = "Yes",
+            Button2 = "No"
+        })
+    end)
+end)
+
 updateStatus("Script loaded - press Auto Chest Farm")
-notify("Blox Fruits mod menu loaded")
+notify("VayuHub Auto Chest loaded successfully!")
